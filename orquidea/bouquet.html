@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ramo de Orquídeas Point-Lines</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+// A hand-tied bouquet of moth orchids (Phalaenopsis) in the point-lines style of divyashrma18's "lily" repo.
+
+const TAU = Math.PI * 2, PI = Math.PI;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+let _s = 20261213;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const LIGHT = norm([-0.35, 0.55, 0.78]);
+const HALF = norm([LIGHT[0], LIGHT[1], LIGHT[2] + 1]);     // half-vector for a viewer on +z: where leaves shine
+
+const PTS = [], HAIR = [], CONN = [], GLOW = [];
+const surfSamples = [];
+// PIV: what the current part sways from: xyz = pivot, w = how much it sways (0..1)
+let PIV = [0, 0, 0, 0];
+let TAG = 0;                           // 1 while adding parts whose points can anchor the string-art lines
+const STRIDE = 15;
+function put(arr, p, c, v, seed, flag, piv = PIV) { arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag, piv[0], piv[1], piv[2], piv[3]); }
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  const X = norm(cross(Math.abs(Z[1]) > 0.7 ? [0, 0, 1] : [0, 1, 0], Z));
+  const Y = cross(Z, X);
+  return {
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+const C = {
+  heart: [0.11, 0.02, 0.24], body: [0.30, 0.09, 0.57], edge: [0.50, 0.32, 0.82], rim: [0.80, 0.68, 1.0],
+  vein: [0.09, 0.01, 0.20], spot: [0.06, 0.0, 0.13], back: [0.40, 0.28, 0.60],
+  lip: [0.28, 0.02, 0.34], lipTip: [0.74, 0.52, 0.95], gold: [1.0, 0.72, 0.18], column: [0.93, 0.90, 1.0], cap: [0.80, 0.70, 1.0],
+  anther: [1.0, 0.93, 0.75], hairB: [0.72, 0.58, 1.0], hairT: [0.95, 0.93, 1.0],
+  stem: [0.24, 0.31, 0.17], bud: [0.42, 0.50, 0.32], budTip: [0.50, 0.26, 0.78],
+  leafD: [0.03, 0.15, 0.07], leafL: [0.11, 0.29, 0.13], rib: [0.20, 0.40, 0.20], leafSheen: [0.45, 0.60, 0.52], leafEdge: [0.22, 0.07, 0.26],
+  ribbon: [0.34, 0.10, 0.55],
+};
+
+function shade(n, lift) {             // n faces the viewer
+  let k = (lift + 0.75 * Math.max(0, dot(n, LIGHT)) + 0.35 * Math.pow(1 - n[2], 2)) * (0.84 + 0.3 * rand());
+  if (rand() < 0.04) k *= 1.5;         // sparkle grains
+  return k;
+}
+const lit = (c, k) => [Math.min(1, c[0] * k), Math.min(1, c[1] * k), Math.min(1, c[2] * k)];
+// soft satin sheen where a face turns toward the light
+const satin = (c, n) => mix3(c, [0.88, 0.84, 1.0], Math.pow(Math.max(0, dot(n, HALF)), 24) * 0.32);
+const bez = (P, t) => { const m = 1 - t, k = [m * m * m, 3 * m * m * t, 3 * m * t * t, t * t * t]; return [0, 1, 2].map(q => k[0] * P[0][q] + k[1] * P[1][q] + k[2] * P[2][q] + k[3] * P[3][q]); };
+
+// Samples a parametric surface into shaded points. S.sample() -> [u, v] or null; S.pos / S.inward are local.
+// glow: share of points that also get a soft halo (a 4th channel from paint overrides it per point);
+// dew: share that get a twinkling glint on the visible face.
+function addSurface(fr, S, n, paint, glow = 0, dew = 0) {
+  for (let made = 0, guard = 0; made < n && guard < n * 40; guard++) {
+    const uv = S.sample(); if (!uv) continue;
+    const [u, v] = uv, P = S.pos(u, v), e = 0.002;
+    let nl = norm(cross(sub(S.pos(u + e, v), P), sub(S.pos(u, v + e), P)));
+    if (dot(nl, S.inward(u, v)) < 0) nl = nl.map(x => -x);
+    let nw = fr.dir(nl);
+    const inner = nw[2] > 0;           // the inner face is the one turned to the viewer
+    if (!inner) nw = nw.map(x => -x);
+    const c = paint(u, v, inner, nw); if (!c) continue;
+    const W = fr.pt(P);
+    put(PTS, W, c, [0, 0, 0], rand(), 0);
+    if (++made % 14 === 0 && TAG) surfSamples.push([W, PIV]);
+    if (rand() < (c.length > 3 ? c[3] : glow)) put(GLOW, W, [c[0] * 0.08, c[1] * 0.08, c[2] * 0.08], [7, 0, 0], rand(), 0);
+    if (inner && rand() < dew) put(GLOW, W, [0.9, 0.88, 1.0], [1.8, 1, 0], rand(), 0);
+  }
+}
+
+// Fringe of fine hairs along a blade's edges, pointing outward as on the lily.
+function addHairs(fr, S, n, len, base, tip) {
+  for (let i = 0; i < n; i++) {
+    const u = 0.08 + 0.92 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1, P = S.pos(u, v);
+    let d = norm(sub(S.pos(Math.min(1.02, u + 0.03 * rnd(-1, 2)), v * 1.3), P));
+    d = norm([d[0] + rnd(-.45, .45), d[1] + rnd(-.45, .45), d[2] + rnd(-.45, .45)]);
+    const l = len * rnd(0.5, 1.5) * (rand() < 0.08 ? 2.2 : 1), seed = rand();
+    const W = fr.pt(P), V = fr.dir(d).map(x => x * l);
+    put(HAIR, W, base, V, seed, 0); put(HAIR, W, tip, V, seed, 1);
+  }
+}
+
+// Width profiles: narrow at the base, widest at p/(p+q), rounded at the tip when q is about 0.5.
+const obovate = (p, q) => { const m = p / (p + q), M = Math.pow(m, p) * Math.pow(1 - m, q); return u => Math.pow(u, p) * Math.pow(1 - u, q) / M; };
+
+// A tepal or leaf blade starting at org. Its midline is integrated from two angles: phi tilts it out of the
+// flower's plane (a1, a2 curl it backward) and psi steers it within the plane (bend, then curl toward the tip).
+function bladeSurface(o) {
+  o = Object.assign({ a1: 0, a2: 0, tw: 0, bend: 0, curl: 0, c0: 0.6, k: 0.3, ruf: 0, fr: 10, ph: 0, groove: 0.1, org: [0, 0, 0], shape: obovate(0.8, 0.6) }, o);
+  const N = 160, A = new Float32Array((N + 1) * 5), d = o.L / N;
+  let x = o.org[0] + Math.cos(o.az) * 0.03 * o.L, y = o.org[1] + Math.sin(o.az) * 0.03 * o.L, z = o.org[2];
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, ph = o.phi0 + o.a1 * u + o.a2 * u * u * u, ps = o.az + o.bend * u + o.curl * Math.pow(smooth(o.c0, 1, u), 1.5);
+    A.set([x, y, z, ph, ps], i * 5);
+    x += Math.sin(ph) * Math.cos(ps) * d; y += Math.sin(ph) * Math.sin(ps) * d; z += Math.cos(ph) * d;
+  }
+  const width = u => o.W * o.shape(clamp(u));
+  function basis(u) {          // midline point, across-blade direction s and face normal n at u, twist included
+    const f = clamp(u) * N, i = Math.min(N - 1, f | 0), t = f - i, g = k => A[i * 5 + k] + (A[i * 5 + 5 + k] - A[i * 5 + k]) * t;
+    const tw = o.tw * clamp(u), ct = Math.cos(tw), st = Math.sin(tw);
+    const cs = Math.cos(g(4)), ss = Math.sin(g(4)), cp = Math.cos(g(3)), sp = Math.sin(g(3));
+    return { c: [g(0), g(1), g(2)], s: [-ss * ct - cp * cs * st, cs * ct - cp * ss * st, sp * st], n: [ss * st - cp * cs * ct, -cs * st - cp * ss * ct, sp * ct] };
+  }
+  function pos(u, v) {
+    const uc = clamp(u), b = basis(uc), w = width(uc);
+    const off = w * (-o.k * v * v + o.ruf * Math.sin(uc * o.fr + o.ph + v * 1.3) * v * v * smooth(0.15, 0.6, uc) - o.groove * Math.exp(-(v * v) / 0.02));
+    return [0, 1, 2].map(q => b.c[q] + b.s[q] * v * w + b.n[q] * off);
+  }
+  // sampling by width keeps the density even over the blade
+  return { pos, width, L: o.L, inward: u => basis(u).n, sample: () => { const u = rand(); return rand() * o.W < width(u) ? [u, rnd(-1, 1)] : null; } };
+}
+
+// Sepals and petals: a dark violet heart with veins and dark speckles that fade outward, lighter violet
+// toward the margin, then a glowing lavender rim with its fringe of hairs.
+function addTepal(fr, o, n, nHair) {
+  const S = bladeSurface(o), spots = [];
+  for (let i = 0; i < 90; i++) spots.push([0.06 + 0.62 * Math.pow(rand(), 1.3), rnd(-0.85, 0.85), rnd(0.008, 0.02) * o.L]);
+  for (let i = 0; i < 6; i++) spots.push([rnd(0.08, 0.3), rnd(-0.5, 0.5), rnd(0.025, 0.045) * o.L]);   // a few blotches by the heart
+  addSurface(fr, S, n, (u, v, inner, nrm) => {
+    const av = Math.abs(v), w = S.width(u);
+    if (!inner) return lit(mix3(C.back, C.rim, smooth(0.8, 1, av) * 0.5), shade(nrm, 0.3));
+    let c = mix3(C.heart, C.body, smooth(0.05, 0.55, u));
+    c = mix3(c, C.edge, smooth(0.5, 1, Math.max(av, u)) * 0.45);
+    const v1 = v * 8 + 0.1 * Math.sin(u * 7 + v * 3), d1 = Math.abs(v1 - Math.round(v1));
+    const v2 = v * 21 + 0.25 * Math.sin(u * 13 + v * 5), d2 = Math.abs(v2 - Math.round(v2)), fade = 1 - smooth(0.45, 0.95, u);
+    c = mix3(c, C.vein, ((1 - smooth(0.02, 0.13, d1)) * 0.4 + (1 - smooth(0.03, 0.18, d2)) * 0.15) * fade);
+    for (const sp of spots) {
+      const du = (u - sp[0]) * o.L, dv = (v - sp[1]) * w;
+      if (du * du * 0.5 + dv * dv < sp[2] * sp[2]) { c = mix3(c, C.spot, 0.85); break; }
+    }
+    const de = Math.min((1 - av) * w, (1 - u) * o.L * 0.5), rim = (1 - smooth(0, 0.06 * o.L, de)) * smooth(0.25, 0.5, u);
+    c = mix3(c, C.rim, rim * 0.9);
+    return [...satin(lit(c, shade(nrm, 0.38) * (0.75 + 0.25 * smooth(0, 0.3, u))), nrm), rim * 0.03];   // halos only along the rim
+  }, 0, 0.001);
+  addHairs(fr, S, nHair, o.L * 0.04, C.hairB, C.hairT);
+}
+
+// Lip: two small horns beside the column, a plum diamond hanging below with two curled whiskers,
+// and a gold cushion where they meet.
+function addLip(fr, P, n) {
+  for (const sx of [-1, 1]) {
+    const S = bladeSurface({ L: 0.25 * P, W: 0.08 * P, az: PI / 2 - sx * 0.6, phi0: 0.95, a1: 0.35, k: -0.6, curl: sx * 0.7, groove: 0,
+      shape: obovate(0.8, 0.5), org: [sx * 0.05 * P, -0.09 * P, 0.08 * P] });
+    addSurface(fr, S, n(3500), (u, v, inner, nrm) => {
+      let c = mix3(C.gold, C.lip, smooth(0.08, 0.4, u));
+      const st = Math.abs(Math.sin(v * 7 + u * 3));
+      c = mix3(c, C.vein, (1 - smooth(0.1, 0.4, st)) * 0.55 * smooth(0.15, 0.4, u));
+      return satin(lit(mix3(c, C.lipTip, smooth(0.85, 1, u) * 0.35), shade(nrm, 0.42)), nrm);
+    }, 0.015);
+  }
+  const M = bladeSurface({ L: 0.46 * P, W: 0.17 * P, az: -PI / 2, phi0: 1.05, a1: 0.55, k: -0.12, ruf: 0.05, fr: 6, ph: rnd(0, TAU), groove: 0.02,
+    shape: obovate(0.9, 0.8), org: [0, -0.11 * P, 0.11 * P] });
+  addSurface(fr, M, n(9000), (u, v, inner, nrm) => {
+    let c = mix3(C.lip, C.lipTip, smooth(0.75, 1, Math.abs(v)) * 0.45);
+    c = mix3(c, C.spot, (1 - smooth(0.05, 0.3, Math.abs(Math.sin(v * 6 + u * 1.5)))) * 0.5 * smooth(0.1, 0.4, u));   // dark stripes
+    c = mix3(c, C.gold, (1 - smooth(0, 0.22, u)) * (1 - smooth(0, 0.45, Math.abs(v))) * 0.6);                     // gold throat
+    return lit(c, shade(nrm, inner ? 0.42 : 0.3));
+  }, 0.015);
+  const tip = M.pos(0.97, 0);
+  for (const sx of [-1, 1]) for (let i = 0, m = n(700); i < m; i++) {     // whiskers curling out from the tip
+    const s = rand(), th = s * 3.2, R = 0.045 * P * (1 - 0.4 * s), r = 0.003 * P * rnd(-1, 1);
+    const p = [tip[0] + sx * (R * (1 - Math.cos(th)) + 0.01 * P) + r, tip[1] - R * Math.sin(th) + r, tip[2] + 0.04 * P * s];
+    put(PTS, fr.pt(p), lit(mix3(C.lip, C.lipTip, smooth(0, 0.5, s)), 0.9 + 0.3 * rand()), [0, 0, 0], rand(), 0);
+  }
+  const cal = {
+    sample: () => [Math.acos(1 - rand()), rand() * TAU],
+    pos: (a, b) => [Math.sin(a) * Math.cos(b) * 0.06 * P, -0.115 * P + Math.sin(a) * Math.sin(b) * 0.045 * P, 0.13 * P + Math.cos(a) * 0.035 * P],
+    inward: (a, b) => [Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)],
+  };
+  addSurface(fr, cal, n(1800), () => rand() < 0.15 ? lit(C.vein, 1.2) : lit(C.gold, 0.7 + 0.25 * rand()), 0.015);
+}
+
+// Column: a short pale beak at the heart with a rounded lavender cap and a cream anther at its tip.
+function addColumn(fr, P, n) {
+  const L = 0.13 * P, cf = frame(fr.pt([0, 0, 0.03 * P]), fr.dir([0, -0.25, 1]));
+  const rad = s => 0.045 * P * (1 - 0.3 * s) * (s > 0.8 ? 0.1 + 0.9 * Math.sqrt(Math.max(0, 1 - ((s - 0.8) / 0.2) ** 2)) : 1);
+  const surf = {
+    sample: () => [rand(), rand() * TAU],
+    pos: (s, th) => { const r = rad(s); return [Math.cos(th) * r, Math.sin(th) * r, s * L]; },
+    inward: (s, th) => [Math.cos(th), Math.sin(th), 0],
+  };
+  addSurface(cf, surf, n, (s, th, inner, nrm) => lit(mix3(C.column, C.cap, smooth(0.75, 0.9, s)), shade(nrm, 0.3)), 0.02);
+  const tip = cf.pt([0, -0.012 * P, L * 0.92]);
+  for (let i = 0; i < n * 0.3; i++) {
+    const a = Math.acos(1 - 2 * rand()), b = rand() * TAU, nr = [Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)];
+    if (nr[2] < -0.2) continue;
+    put(PTS, tip.map((x, q) => x + nr[q] * 0.022 * P), lit(C.anther, shade(nr, 0.35)), [0, 0, 0], rand(), 0);
+  }
+}
+
+// One flower, after a front-view photo (lengths in petal lengths P): oval dorsal sepal, two round petals
+// nearly as wide as long, lateral sepals about 50 degrees off vertical, and the small lip at the heart.
+// open < 1 holds the sepals and petals forward in a cup, as on a flower that is still opening.
+function addOrchid(center, axis, P, rot = 0, open = 1) {
+  const fr = frame(center, axis), n = c => c * P * P * 1.2 | 0, j = () => rnd(0.97, 1.03), cup = 1 - open;
+  const T = (az, L, W, o) => Object.assign({ az: az + rot, L: L * P * j(), W: W * P, tw: rnd(-0.08, 0.08), ruf: 0.06, fr: rnd(11, 17), ph: rnd(0, TAU), groove: 0.05 }, o);
+  const sep = { phi0: 1.46 - 0.75 * cup, a1: 0.15 * open, a2: 0.3 * open, k: 0.2, shape: obovate(0.8, 0.55), org: [0, 0, -0.07 * P] };
+  addTepal(fr, T(PI / 2 + rnd(-0.04, 0.04), 0.97, 0.34, sep), n(16000), n(300));
+  addTepal(fr, T(PI * 1.5 - 0.84, 1.05, 0.25, { ...sep, bend: 0.06 }), n(13000), n(260));
+  addTepal(fr, T(PI * 1.5 + 0.84, 1.05, 0.25, { ...sep, bend: -0.06 }), n(13000), n(260));
+  const pet = { phi0: 1.40 - 0.85 * cup, a1: 0.25 * open, a2: 0.35 * open, k: 0.18, shape: obovate(0.8, 0.5) };
+  addTepal(fr, T(PI - 0.2, 1.0, 0.55, pet), n(26000), n(450));
+  addTepal(fr, T(0.2, 1.0, 0.55, pet), n(26000), n(450));
+  addLip(fr, P, n);
+  addColumn(fr, P, n(2500));
+}
+
+// A stem along a cubic Bezier, radius r0 -> r1. It sways from base, more toward its end (weight w0 -> w1).
+function addTube(Pc, r0, r1, n, base, w0, w1) {
+  for (let i = 0; i < n; i++) {
+    const s = rand(), c = bez(Pc, s);
+    const d = norm(sub(bez(Pc, Math.min(1, s + 0.005)), bez(Pc, Math.max(0, s - 0.005))));
+    const a = norm(cross(d, [0, 0, 1])), b = cross(d, a), th = rand() * TAU;
+    const nr = [0, 1, 2].map(q => a[q] * Math.cos(th) + b[q] * Math.sin(th));
+    if (nr[2] < -0.3) continue;                                // the far side never shows
+    const r = r0 + (r1 - r0) * s, W = [c[0] + nr[0] * r, c[1] + nr[1] * r, c[2] + nr[2] * r];
+    PIV = [...base, w0 + (w1 - w0) * s];
+    put(PTS, W, lit(mix3(C.stem, C.bud, 0.1 + 0.1 * rand()), shade(nr, 0.35)), [0, 0, 0], rand(), 0);
+    if (i % 10 === 0 && TAG) surfSamples.push([W, PIV]);
+  }
+}
+
+// A closed bud: a plump teardrop along dir from its base, green turning pink as it gets ready to open.
+function addBud(at, dir, Lb, Rb, pink, n) {
+  const fr = frame(at, dir), rad = u => Rb * Math.pow(Math.sin(PI * Math.min(u, 0.999)), 0.55) * (1 - 0.3 * u);
+  const S = {
+    sample: () => { const u = rand(); return rand() < rad(u) / Rb ? [u, rand() * TAU] : null; },
+    pos: (u, th) => { const r = rad(u); return [Math.cos(th) * r, Math.sin(th) * r, u * Lb]; },
+    inward: (u, th) => [Math.cos(th), Math.sin(th), 0],
+  };
+  addSurface(fr, S, n, (u, th, inner, nrm) => {
+    let c = mix3(C.bud, C.budTip, smooth(0.15, 0.9, u) * pink);
+    c = mix3(c, C.stem, Math.pow(Math.abs(Math.cos(1.5 * th)), 14) * 0.45);   // seams between the sepals
+    return satin(lit(c, shade(nrm, 0.4)), nrm);
+  }, 0.01);
+}
+
+// Broad glossy leaf with a pale midrib, fine parallel veins and a plum-tinged margin.
+function addLeaf(fr, o, n) {
+  addSurface(fr, bladeSurface(o), n, (u, v, inner, nrm) => {
+    const av = Math.abs(v);
+    let c = mix3(C.leafD, C.leafL, 0.3 + 0.25 * u);
+    c = mix3(c, C.rib, (1 - smooth(0, 0.07, av)) * 0.6);
+    c = mix3(c, C.leafD, (1 - smooth(0, 0.3, Math.abs(Math.cos(v * 15)))) * 0.3);
+    c = mix3(c, C.leafEdge, smooth(0.86, 1, av) * 0.5);
+    return mix3(lit(c, shade(nrm, inner ? 0.35 : 0.22)), C.leafSheen, Math.pow(Math.max(0, dot(nrm, HALF)), 40) * 0.6);
+  });
+}
+
+const blen = Pc => { let L = 0; for (let i = 1; i <= 24; i++) { const a = bez(Pc, (i - 1) / 24), b = bez(Pc, i / 24); L += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]); } return L; };
+const ID = frame([0, 0, 0], [0, 0, 1]);                  // world axes
+
+// Satin ribbon: deep violet, a paler woven edge and a broad sheen where it turns to the light.
+const paintRibbon = (s, v, inner, nrm) => {
+  const c = mix3(C.ribbon, C.rim, smooth(0.8, 1, Math.abs(v)) * 0.35);
+  return mix3(lit(c, shade(nrm, 0.4)), [0.9, 0.86, 1.0], Math.pow(Math.max(0, dot(nrm, HALF)), 10) * 0.45);
+};
+// A ribbon strip along the centreline Cf(s), its flat side spread across Bf(s) by hw.
+// cut > 0 notches the far end into a swallowtail.
+function addRibbon(Cf, Bf, hw, n, cut = 0) {
+  addSurface(ID, {
+    sample: () => { const s = rand(), v = rnd(-1, 1); return s < 1 - cut * (1 - Math.abs(v)) ? [s, v] : null; },
+    pos: (s, v) => { const c = Cf(s), b = Bf(s); return [c[0] + b[0] * v * hw, c[1] + b[1] * v * hw, c[2] + b[2] * v * hw]; },
+    inward: () => [0, 0, 1],
+  }, n, paintRibbon);
+}
+
+// The bow that ties the stems at T: a band around the bundle, two loops, two tails and a knot.
+function addBow(T, rb) {
+  addSurface(ID, {
+    sample: () => [rnd(-0.7, 0.7) * PI, rnd(-1, 1)],
+    pos: (th, h) => [T[0] + Math.sin(th) * rb, T[1] + h * 0.085 + th * 0.025, T[2] + Math.cos(th) * rb],
+    inward: th => [Math.sin(th), 0, Math.cos(th)],
+  }, 5000, paintRibbon);
+  const K = [T[0], T[1], T[2] + rb + 0.02];
+  for (const sx of [-1, 1]) {
+    const d = norm([sx, 0.42, 0]), e = [-d[1], d[0], 0], A = 0.19, Bm = 0.075;
+    addRibbon(s => { const th = s * TAU, a = A * (1 - Math.cos(th)), b = Bm * Math.sin(th);
+                     return [K[0] + d[0] * a + e[0] * b, K[1] + d[1] * a + e[1] * b, K[2] + 0.07 * (1 - Math.cos(th))]; },
+              s => { const th = s * TAU, ta = A * Math.sin(th), tb = Bm * Math.cos(th);
+                     return norm([-(d[1] * ta + e[1] * tb), d[0] * ta + e[0] * tb, 0]); },
+              0.055, 5500);
+    addRibbon(s => [K[0] + sx * (0.06 + 0.2 * s + 0.03 * Math.sin(s * 4)), K[1] - 0.04 - 0.5 * s, K[2] + 0.02 + 0.04 * s],
+              s => { const tw = sx * (0.25 + 0.6 * s); return norm([Math.cos(tw), 0.35 * sx * Math.cos(tw), Math.sin(tw)]); },
+              0.048, 4000, 0.15);
+  }
+  addSurface(ID, {
+    sample: () => [Math.acos(1 - rand()), rand() * TAU],
+    pos: (a, b) => [K[0] + Math.sin(a) * Math.cos(b) * 0.065, K[1] + Math.sin(a) * Math.sin(b) * 0.058, K[2] + 0.015 + Math.cos(a) * 0.04],
+    inward: (a, b) => [Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)],
+  }, 1800, paintRibbon);
+}
+
+// A long thin grass blade arching out of the bouquet.
+function addGrass(o, n) {
+  addSurface(ID, bladeSurface({ k: 0, groove: 0, ruf: 0, W: 0.03, phi0: PI / 2, shape: u => 1 - 0.75 * u, ...o }), n, (u, v, inner, nrm) =>
+    mix3(lit(mix3(C.leafD, C.rib, 0.35 + 0.4 * u), shade(nrm, 0.35)), C.leafSheen, Math.pow(Math.max(0, dot(nrm, HALF)), 30) * 0.5));
+}
+
+function buildScene() {
+  // nine flowers in a low dome, layered so each overlap is cleanly in front or behind; their stems cross at the bow
+  const T = [0, -1.3, 0.05];                               // where the stems are tied; the bouquet sways from here
+  const sw = y => 0.1 + 0.5 * smooth(T[1], 1.9, y);        // sway weight rises with height
+  function stemTo(top, facing) {                           // a stem from the tie to top, leaving top against facing
+    const Ti = [T[0] + clamp(top[0] * 0.025, -0.05, 0.05) + rnd(-0.02, 0.02), T[1] + rnd(-0.03, 0.03), T[2] + rnd(-0.05, 0.05)];
+    const u = norm([(top[0] - Ti[0]) * 0.2, 1, (top[2] - Ti[2]) * 0.1]), E = Ti.map((x, q) => x - u[q] * 1.55 / u[1]);
+    const up = [Ti, Ti.map((x, q) => x + u[q] * 0.8), top.map((x, q) => x - facing[q] * 0.35 - (q === 1 ? 0.15 : 0)), top];
+    const dn = [Ti, Ti.map((x, q) => x - u[q] * 0.4), E.map((x, q) => x + u[q] * 0.4), E];
+    addTube(up, 0.022, 0.02, blen(up) * 4200 | 0, T, sw(Ti[1]), sw(top[1]));
+    const tag = TAG; TAG = 0;                             // the lines stay above the bow
+    addTube(dn, 0.022, 0.024, blen(dn) * 5500 | 0, T, sw(Ti[1]), sw(Ti[1]));
+    TAG = tag;
+  }
+
+  [
+    [[0.0, 0.62, 0.55], [0.03, 0.06, 1], 0.80, 0.04, 1],          // the front flower in the middle
+    [[-1.5, 0.74, 0.05], [-0.3, 0.12, 1], 0.70, 0.12, 1],
+    [[1.5, 0.69, 0.1], [0.3, 0.1, 1], 0.70, -0.1, 1],
+    [[-0.85, 0.0, 0.35], [-0.15, -0.12, 1], 0.66, -0.08, 1],
+    [[0.9, -0.03, 0.4], [0.17, -0.12, 1], 0.66, 0.1, 1],
+    [[-0.75, 1.32, -0.25], [-0.12, 0.3, 1], 0.62, 0.15, 1],
+    [[0.75, 1.34, -0.3], [0.15, 0.3, 1], 0.62, -0.18, 0.85],
+    [[-2.25, 0.12, -0.35], [-0.55, 0.0, 1], 0.60, 0.2, 0.75],
+    [[2.25, 0.07, -0.3], [0.55, -0.05, 1], 0.60, -0.22, 1],
+  ].forEach(([c, ax, P, rot, open]) => {
+    const a = norm(ax);
+    TAG = 1;
+    stemTo(c.map((x, q) => x - a[q] * 0.1 * P), a);
+    PIV = [...T, sw(c[1])];
+    addOrchid(c, a, P, rot, open);
+    TAG = 0;
+  });
+
+  [[[0.05, 1.7, -0.55], [0.05, 1, 0.15], 0.26, 0.11, 0.75], [[-1.9, 1.35, -0.6], [-0.45, 1, 0.1], 0.2, 0.085, 0.4],
+   [[1.95, 1.3, -0.6], [0.5, 1, 0.1], 0.22, 0.09, 0.55]].forEach(([at, dir, Lb, Rb, pink]) => {
+    const d = norm(dir);
+    TAG = 1;
+    stemTo(at, d);
+    PIV = [...T, sw(at[1])];
+    addBud(at, d, Lb, Rb, pink, 22000 * Lb * Rb / 0.07 | 0);
+    TAG = 0;
+  });
+
+  PIV = [...T, 0.1];
+  addBow(T, 0.1);
+
+  // broad leaves fanned out behind the flowers, then grass blades looping out of the bunch
+  const leaf = { k: 0.22, groove: 0.08, ruf: 0.02, shape: obovate(0.55, 0.45), phi0: 1.62, a1: 0.3 };
+  PIV = [...T, 0.3];
+  addLeaf(ID, { ...leaf, org: [-1.6, 0.45, -0.85], az: PI + 0.1, L: 2.0, W: 0.38, bend: 0.35, tw: 0.3 }, 36000);
+  addLeaf(ID, { ...leaf, org: [1.6, 0.4, -0.85], az: -0.1, L: 2.0, W: 0.38, bend: -0.35, tw: -0.3 }, 36000);
+  addLeaf(ID, { ...leaf, org: [-0.9, -0.2, -0.6], az: PI + 0.7, L: 1.6, W: 0.32, bend: 0.25, tw: 0.3 }, 24000);
+  addLeaf(ID, { ...leaf, org: [0.9, -0.25, -0.6], az: -0.7, L: 1.6, W: 0.32, bend: -0.25, tw: -0.3 }, 24000);
+  PIV = [...T, 0.45];
+  for (const g of [
+    { org: [-0.4, 1.0, -0.7], az: PI / 2 + 0.35, L: 2.4, bend: 2.2 },
+    { org: [0.5, 1.0, -0.7], az: PI / 2 - 0.3, L: 2.5, bend: -2.3 },
+    { org: [-1.4, 0.4, -0.65], az: PI - 0.5, L: 1.9, bend: 1.5 },
+    { org: [1.4, 0.3, -0.65], az: 0.45, L: 2.0, bend: -1.6 },
+    { org: [0.1, 1.1, -0.75], az: PI / 2 + 0.1, L: 1.5, bend: 1.0 },
+  ]) addGrass(g, 4500);
+
+  // the lily's string-art: faint lines behind the flowers between points at the same height
+  const bins = new Map(), bh = 0.022;
+  surfSamples.forEach(([p], i) => { const k = Math.floor(p[1] / bh); if (!bins.has(k)) bins.set(k, []); bins.get(k).push(i); });
+  let made = 0, guard = 0;
+  while (made < 6000 && guard++ < 300000) {
+    const [a, pa] = surfSamples[rand() * surfSamples.length | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + (rand() * 3 | 0) - 1); if (!row) continue;
+    const [b, pb] = surfSamples[row[rand() * row.length | 0]], dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.25 || dx > 1.4) continue;
+    const z = Math.min(a[2], b[2]) - rnd(0.2, 0.5), g = rnd(0.3, 0.9);
+    const col = [g * 0.82, g * 0.78, g];
+    put(CONN, [a[0], a[1], z], col, [0, 0, 0], rand(), 0, pa);
+    put(CONN, [b[0], b[1], z], col, [0, 0, 0], rand(), 0, pb);
+    made++;
+  }
+  // motes drifting up through the dark
+  PIV = [0, 0, 0, 0];
+  for (let i = 0; i < 220; i++) put(GLOW, [rnd(-3.6, 3.6), rnd(-2.5, 2.5), rnd(-1.5, 1.5)], [0.78, 0.66, 1].map(x => x * rnd(0.3, 0.8)), [rnd(1.2, 2.4), 0.7, 1], rand(), 0);
+}
+buildScene();
+
+const VS = `
+attribute vec3 aPos, aCol, aVec; attribute vec2 aSF; attribute vec4 aPiv;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uMode;
+varying vec4 vC; varying float vSoft;
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+vec3 swing(vec3 p){                                           // the spray sways from the base of its stem
+  float ph = dot(aPiv.xyz, vec3(2.3, 1.1, 3.7));
+  float a = aPiv.w * (0.04*sin(uT*0.8 + ph) + 0.015*sin(uT*1.3 + ph*1.7));
+  float b = aPiv.w * 0.03*sin(uT*0.6 + ph*1.3);
+  vec3 d = p - aPiv.xyz;
+  d.xy = mat2(cos(a), sin(a), -sin(a), cos(a)) * d.xy;
+  d.yz = mat2(cos(b), sin(b), -sin(b), cos(b)) * d.yz;
+  return aPiv.xyz + d;
+}
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  vec3 p = aPos;
+  if (uMode > 1.5 && aVec.z > 0.5) {                          // drifting mote: rises and wraps around
+    p.y = mod(p.y + uT*0.05*(0.6 + s) + 2.5, 5.0) - 2.5;
+    p.x += 0.12*sin(uT*0.27 + s*40.0);
+  }
+  p = swing(p);
+  p += 0.035 * flow(p, uT);                                   // slow breathing wobble
+  p += 0.010 * flow(p*3.7 + 4.0, uT*1.9);                     // finer ripple over the surface
+  p += 0.0035 * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));  // grain shimmer
+  vec3 hv = aVec * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+  hv += length(aVec) * 0.4 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+  p += tip * hv;
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, q.y*uF, (-q.z*0.15 - uBias)*w, w);
+  float size = uPs * 6.0 / w, a = uAlpha * (1.0 - 0.45*tip);
+  if (uMode > 1.5) {                                          // glow sprites: halos, glints, motes
+    size *= aVec.x;
+    a *= mix(1.0, 0.25 + 2.5*pow(max(0.0, sin(uT*0.7 + s*83.0)), 12.0), aVec.y);
+  }
+  gl_PointSize = size;
+  vC = vec4(aCol * mix(0.55, 1.0, smoothstep(-1.5, 1.0, q.z)), a);   // farther back is dimmer
+  vSoft = step(1.5, uMode);
+}`;
+const FS = `precision mediump float; varying vec4 vC; varying float vSoft;
+void main(){
+  vec4 c = vC;
+  if (vSoft > 0.5) { vec2 d = gl_PointCoord*2.0 - 1.0; float r2 = dot(d, d); if (r2 > 1.0) discard; c.a *= exp(-r2*3.5); }
+  gl_FragColor = c;
+}`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF', 'aPiv']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uMode']) U[n] = gl.getUniformLocation(prog, n);
+
+function buf(arr) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW); return { b, n: arr.length / STRIDE }; }
+const B = { pts: buf(PTS), hair: buf(HAIR), conn: buf(CONN), glow: buf(GLOW) };
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = STRIDE * 4;
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF); gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, S, 36);
+  gl.enableVertexAttribArray(loc.aPiv); gl.vertexAttribPointer(loc.aPiv, 4, gl.FLOAT, false, S, 44);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+let paused = false, t = 0, last = performance.now();
+addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
+  mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
+  const ay = Math.sin(t * 0.23) * 0.10 + mouse.x * 0.28, ax = Math.sin(t * 0.17 + 1) * 0.04 + mouse.y * 0.16;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  // R = Rx * Ry  (column-major)
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+  gl.depthMask(true);   // must be on, or the depth buffer is never cleared
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.15, 6 * asp / 2.6));      // the whole bouquet on wide screens; narrow ones crop its sides
+  gl.uniform1f(U.uPs, Math.max(1.7, Math.min(cv.height, cv.width * 1.2) / 900 * 2.75));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(U.uMode, 0); gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  bind(B.pts); gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform1f(U.uMode, 1); gl.uniform1f(U.uAlpha, 0.16);
+  bind(B.conn); gl.drawArrays(gl.LINES, 0, B.conn.n);
+  gl.uniform1f(U.uAlpha, 0.7); gl.uniform1f(U.uBias, 0.004);
+  bind(B.hair); gl.drawArrays(gl.LINES, 0, B.hair.n);
+
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);                          // light adds up: halos, glints, motes
+  gl.uniform1f(U.uMode, 2); gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0.01);
+  bind(B.glow); gl.drawArrays(gl.POINTS, 0, B.glow.n);
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
